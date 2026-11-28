@@ -22,7 +22,7 @@ from src.utils import (
 from src.utils.acquisition_metadata import get_scan_extent_mm, read_recording_parameters
 from src.utils.config_loader import get_unified_segmentation_params, require_config_keys
 from src.utils.path_helpers import extract_frame_from_filename
-from src.utils.common_exceptions import ConfigError
+from src.utils.common_exceptions import ConfigError, ImageProcessingError
 from src.core.depth_reconstruction import (
     add_reconstructed_depth,
     attach_reconstructed_depth_to_subset,
@@ -103,19 +103,13 @@ def run_stage_02_characterization(
 
     s1_particles_df['s1_original_index'] = s1_particles_df.index
 
-    # crop
+    # crop (a frame that cannot be read fails the sample: skipping it would drop its
+    # particles from a sample that downstream looks complete)
     crop_records: List[dict] = []
     for image_filename, group in s1_particles_df.groupby('source_image_filename'):
         logger.info(f"Characterizing {len(group)} particles from image: {image_filename}")
         full_image_path = os.path.join(image_dir_path, image_filename)
-        
-        main_image_color = load_image(full_image_path, mode='color')
-        main_image_gray = convert_to_grayscale(main_image_color)
-
-        if main_image_color is None or main_image_gray is None:
-            logger.warning(f"Failed to load image {full_image_path}. Skipping {len(group)} particles.")
-            continue
-
+        main_image_color, main_image_gray = _load_frame_or_raise(full_image_path)
         frame_num = extract_frame_from_filename(image_filename)
         crop_records.extend(
             crop_particles(
@@ -142,6 +136,12 @@ def run_stage_02_characterization(
 
     # measure
     features_df = compute_features(segmented_df, segmentation_params, s2_config)
+    # single particles that cannot be cropped or segmented are skipped with a warning;
+    # this line makes their number visible
+    logger.info(
+        f"Stage 2 particle accounting for {sample_id}: {len(s1_particles_df)} from Stage 1, "
+        f"{len(crops_df)} cropped, {len(segmented_df)} segmented, {len(features_df)} characterized."
+    )
 
     if features_df.empty:
         logger.warning(f"No particles were successfully characterized for sample {sample_id}.")
@@ -218,14 +218,16 @@ def crop_particles(
     illumination_mode: str,
     boundary_threshold_params: Dict[str, Any]
 ) -> List[dict]:
-    """Crop all particles from an image and annotate metadata for downstream features."""
+    """Crop all particles from an image and annotate metadata for downstream features.
+
+    Raises:
+        ImageProcessingError: if ``frame_num`` is None (no frame number in the filename).
+    """
     if frame_num is None:
-        logger.warning(
-            "Could not parse frame from %s. Skipping %d particles.",
-            image_filename,
-            len(particles_df)
+        raise ImageProcessingError(
+            f"Could not parse the frame number from {image_filename!r} "
+            f"({len(particles_df)} particles)."
         )
-        return []
 
     crop_records: List[dict] = []
     for _, s1_particle_row in particles_df.iterrows():
@@ -623,6 +625,15 @@ def _format_track_label(row: pd.Series, fallback_suffix: int) -> str:
     return f"untracked{fallback_value}"
 
 
+def _load_frame_or_raise(full_image_path: str) -> Tuple[np.ndarray, np.ndarray]:
+    """Load a raw frame as (colour, grey); raise ImageProcessingError if it cannot be read."""
+    main_image_color = load_image(full_image_path, mode='color')
+    main_image_gray = convert_to_grayscale(main_image_color)
+    if main_image_color is None or main_image_gray is None:
+        raise ImageProcessingError(f"Failed to load image {full_image_path}.")
+    return main_image_color, main_image_gray
+
+
 def crop_and_save_final_particle_images(
     final_particles_df: pd.DataFrame,
     image_dir_path: str,
@@ -630,7 +641,12 @@ def crop_and_save_final_particle_images(
     sample_id: str,
     output_dir_stage2: str
 ) -> pd.DataFrame:
-    """Recreate final particle crops and record their filenames."""
+    """Recreate final particle crops and record their filenames.
+
+    Every final particle must get its crop file: Stages 3 and 4 read the particle
+    through it. Any failure raises ImageProcessingError before final_particles.csv
+    is written, so a failed sample leaves no final particle table.
+    """
     if final_particles_df.empty:
         return final_particles_df
 
@@ -643,21 +659,19 @@ def crop_and_save_final_particle_images(
     groupby_obj = updated_df.groupby('source_image_filename', dropna=False)
     for image_filename, group in groupby_obj:
         if not isinstance(image_filename, str) or not image_filename:
-            logger.warning('Skipping final particle crops for rows with invalid source image filename.')
-            continue
+            raise ImageProcessingError(
+                f"{len(group)} final particles of {sample_id} have no valid source image filename "
+                f"({image_filename!r})."
+            )
 
         full_image_path = os.path.join(image_dir_path, image_filename)
-        main_image_color = load_image(full_image_path, mode='color')
-        main_image_gray = convert_to_grayscale(main_image_color)
-
-        if main_image_color is None or main_image_gray is None:
-            logger.warning(f"Failed to load image {full_image_path} for final particle crops.")
-            continue
+        main_image_color, main_image_gray = _load_frame_or_raise(full_image_path)
 
         frame_num = extract_frame_from_filename(image_filename)
         if frame_num is None:
-            logger.warning(f"Could not parse frame from filename {image_filename} for final particle crops.")
-            continue
+            raise ImageProcessingError(
+                f"Could not parse the frame number from {image_filename!r} for final particle crops."
+            )
 
         for idx, row in group.iterrows():
             track_label = _format_track_label(row, fallback_suffix=idx)
@@ -674,14 +688,16 @@ def crop_and_save_final_particle_images(
             )
 
             if crop_gray is None:
-                logger.warning('Failed to create final crop for %s.', crop_filename)
-                continue
+                raise ImageProcessingError(f"Failed to create final crop {crop_filename}.")
 
             saved_crop_path = os.path.join(final_dir, crop_filename)
+            # OpenCV reports most write failures by returning False, not by raising
             try:
-                cv2.imwrite(saved_crop_path, crop_gray)
-                updated_df.at[idx, 'final_crop_filename'] = os.path.basename(saved_crop_path)
-            except Exception as exc:  # noqa: BLE001
-                logger.error('Failed to save final crop %s: %s', saved_crop_path, exc)
+                written = cv2.imwrite(saved_crop_path, crop_gray)
+            except cv2.error as exc:
+                raise ImageProcessingError(f"Failed to save final crop {saved_crop_path}: {exc}") from exc
+            if not written:
+                raise ImageProcessingError(f"Failed to save final crop {saved_crop_path} (cv2.imwrite returned False).")
+            updated_df.at[idx, 'final_crop_filename'] = os.path.basename(saved_crop_path)
 
     return updated_df.reset_index(drop=True)

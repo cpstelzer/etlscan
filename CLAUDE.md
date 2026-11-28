@@ -217,7 +217,7 @@ pytest tests/ --ignore=tests/test_acquire_refactor_contracts.py
 pytest tests/test_filename_helpers.py -v
 ```
 
-Expected baseline (Windows rig PC, `wellscan24_env`, full suite): **352 tests pass**,
+Expected baseline (Windows rig PC, `wellscan24_env`, full suite): **420 tests pass**,
 5 pre-existing failures: three in `test_config_refactor_baseline.py` (they assert rig values
 the config has since changed), `test_project_base_dir_expansion.py::…expands_tilde` and
 `test_stage03_ml_columns.py::test_stage3_writes_ml_columns` (both compare POSIX paths).

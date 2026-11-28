@@ -15,7 +15,7 @@ from src.utils import (
 from src.utils.config_loader import get_unified_segmentation_params
 from src.visualization.feature_visualization import visualize_ml_features
 from src.visualization.figure_style import figure_style
-from src.utils.common_exceptions import ProcessingError
+from src.utils.common_exceptions import ImageProcessingError, ProcessingError
 from src.core.image_io_operations import load_image
 from src.core.segmentation import segment_main_body_from_image_float
 from src.core.feature_calculators.bio_features_calculator import calculate_posterior_attributes
@@ -157,21 +157,20 @@ def run_stage_04_biological_analysis(
 
     crop_column = 'meta__crop_filename' if 'meta__crop_filename' in s3_good_particles_df.columns else 'crop_filename'
 
+    # Stage 2 writes a crop for every final particle and Stage 3 copies the good ones, so
+    # a missing or unreadable crop is a data error: skipping it would drop the particle
+    # from a sample that downstream looks complete.
     for index, particle_row in s3_good_particles_df.iterrows():
         crop_filename = particle_row.get(crop_column)
-        if not crop_filename:
-            logger.warning(f"Row {index} is missing 'crop_filename'. Skipping.")
-            continue
-            
+        if not isinstance(crop_filename, str) or not crop_filename:
+            raise ImageProcessingError(
+                f"Stage 4 row {index} of {sample_id} has no crop filename in {crop_column!r} ({crop_filename!r})."
+            )
+
         crop_path = os.path.join(stage3_crops_dir, crop_filename)
-        if not os.path.exists(crop_path):
-            logger.warning(f"Crop file not found: {crop_path}. Skipping.")
-            continue
-            
         image_crop = load_image(crop_path, mode='gray')
         if image_crop is None:
-            logger.warning(f"Failed to load crop image: {crop_path}. Skipping.")
-            continue
+            raise ImageProcessingError(f"Failed to load Stage 4 crop image {crop_path}.")
             
         # --- MODIFIED: Unpack new return values ---
         biological_features, main_props_for_vis, best_egg_for_vis = perform_egg_analysis(

@@ -26,7 +26,7 @@ from src.utils import (
     load_dataframe_from_csv,
     save_dataframe_to_csv,
 )
-from src.utils.common_exceptions import DataValidationError, MLModelError
+from src.utils.common_exceptions import DataValidationError, ImageProcessingError, MLModelError
 from src.utils.config_loader import require_config_sections
 from src.core.feature_calculators.quality_calculator import apply_quality_flag_filters
 
@@ -236,30 +236,23 @@ def _copy_filtered_crops(
     for destination_dir in unique_destinations:
         os.makedirs(destination_dir, exist_ok=True)
 
-    copied_count = 0
-    missing_count = 0
-
-    for _, row in filtered_df.iterrows():
+    # Stage 2 writes a crop for every final particle, and Stage 4 reads the copies, so a
+    # particle without its crop is a data error, not a row to skip.
+    for idx, row in filtered_df.iterrows():
         crop_filename = row.get('crop_filename')
         if not isinstance(crop_filename, str) or not crop_filename:
-            continue
+            raise ImageProcessingError(f"Stage 3 row {idx} has no crop filename ({crop_filename!r}).")
 
         src_path = os.path.join(source_dir, crop_filename)
-
-        if os.path.exists(src_path):
-            for destination_dir in unique_destinations:
-                dest_path = os.path.join(destination_dir, crop_filename)
-                shutil.copy2(src_path, dest_path)
-            copied_count += 1
-        else:
-            logger.warning("Missing crop file for Stage 3 copy: %s", src_path)
-            missing_count += 1
+        if not os.path.exists(src_path):
+            raise ImageProcessingError(f"Missing crop file for Stage 3 copy: {src_path}")
+        for destination_dir in unique_destinations:
+            shutil.copy2(src_path, os.path.join(destination_dir, crop_filename))
 
     logger.info(
-        "Copied %d filtered particle crops to %s (%d missing)",
-        copied_count,
+        "Copied %d filtered particle crops to %s",
+        len(filtered_df),
         ', '.join(unique_destinations),
-        missing_count,
     )
 
 
@@ -475,8 +468,12 @@ def _build_efficientnet_transforms(input_size: int):
         )
 
 
-def _load_crop_as_tensor(image_path: str, preprocess) -> Optional["torch_type.Tensor"]:
-    """Load a crop image as a tensor or return None if missing/unreadable."""
+def _load_crop_as_tensor(image_path: str, preprocess) -> "torch_type.Tensor":
+    """Load a crop image as a tensor; raise ImageProcessingError if missing/unreadable.
+
+    A crop that cannot be scored must not get a silent probability of 0 (it would be
+    classified like a real negative).
+    """
 
     try:
         from PIL import Image
@@ -484,16 +481,14 @@ def _load_crop_as_tensor(image_path: str, preprocess) -> Optional["torch_type.Te
         raise MLModelError(f"Pillow is required to read crop images: {exc}") from exc
 
     if not os.path.exists(image_path):
-        logger.warning("Missing crop image for EfficientNet scoring: %s", image_path)
-        return None
+        raise ImageProcessingError(f"Missing crop image for EfficientNet scoring: {image_path}")
 
     try:
         with Image.open(image_path) as img:
             img = img.convert('RGB')
             return preprocess(img)
     except Exception as exc:
-        logger.warning("Failed to load crop %s for EfficientNet scoring: %s", image_path, exc)
-        return None
+        raise ImageProcessingError(f"Failed to load crop {image_path} for EfficientNet scoring: {exc}") from exc
 
 
 def _score_particles_with_efficientnet(
@@ -530,18 +525,11 @@ def _score_particles_with_efficientnet(
 
     probabilities = [0.0] * len(df)
     for idx, row in df.iterrows():
-        crop_filename = row.get('crop_filename') or row.get('final_crop_filename')
+        crop_filename = row.get('crop_filename')
         if not isinstance(crop_filename, str) or not crop_filename:
-            logger.warning("Row %s is missing crop filename for EfficientNet scoring.", idx)
-            probabilities[idx] = 0.0
-            continue
+            raise ImageProcessingError(f"Row {idx} has no crop filename for EfficientNet scoring ({crop_filename!r}).")
 
-        image_path = os.path.join(crops_dir, crop_filename)
-        tensor = _load_crop_as_tensor(image_path, preprocess)
-        if tensor is None:
-            probabilities[idx] = 0.0
-            continue
-
+        tensor = _load_crop_as_tensor(os.path.join(crops_dir, crop_filename), preprocess)
         batch_tensors.append(tensor)
         batch_indices.append(idx)
 

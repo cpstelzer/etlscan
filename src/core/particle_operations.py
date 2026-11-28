@@ -23,28 +23,33 @@ def crop_rotated(
     angle: float,
     padding: int = 10
 ) -> np.ndarray:
-    """Rotate an image around a center and extract a padded rectangular crop."""
-    # ... (This helper function remains unchanged) ...
+    """Rotate an image around a center and extract a padded rectangular crop.
+
+    The crop is the window of the image rotated about ``center`` that is centred on
+    ``center``, ``size`` plus ``padding`` on each side, clipped to the image frame.
+    Only that window is computed: the rotation matrix is shifted to the window origin
+    and ``cv2.warpAffine`` writes a window-sized array. The result is a new array that
+    shares no memory with ``image`` (Stage 2 keeps every crop of a sample until the
+    stage ends, so a view of a full rotated frame would keep one frame alive per crop).
+    A window that lies entirely outside the image gives an empty array.
+    """
     w, h = size
     w_padded, h_padded = w + 2 * padding, h + 2 * padding
-    
-    rot_mat = cv2.getRotationMatrix2D(center, angle, 1.0)
-    
-    img_rotated = cv2.warpAffine(image, rot_mat, (image.shape[1], image.shape[0]), flags=cv2.INTER_CUBIC)
-    
+
     x_start = int(center[0] - w_padded / 2)
     y_start = int(center[1] - h_padded / 2)
-    x_end = x_start + int(w_padded)
-    y_end = y_start + int(h_padded)
-    
     x_start_clipped = max(0, x_start)
     y_start_clipped = max(0, y_start)
-    x_end_clipped = min(img_rotated.shape[1], x_end)
-    y_end_clipped = min(img_rotated.shape[0], y_end)
-    
-    cropped = img_rotated[y_start_clipped:y_end_clipped, x_start_clipped:x_end_clipped]
-    
-    return cropped
+    x_end_clipped = min(image.shape[1], x_start + int(w_padded))
+    y_end_clipped = min(image.shape[0], y_start + int(h_padded))
+    if x_end_clipped <= x_start_clipped or y_end_clipped <= y_start_clipped:
+        return image[0:0, 0:0].copy()
+
+    rot_mat = cv2.getRotationMatrix2D(center, angle, 1.0)
+    rot_mat[0, 2] -= x_start_clipped
+    rot_mat[1, 2] -= y_start_clipped
+    window_size = (x_end_clipped - x_start_clipped, y_end_clipped - y_start_clipped)
+    return cv2.warpAffine(image, rot_mat, window_size, flags=cv2.INTER_CUBIC)
 
 
 def normalized_crop_config(crop_config: Dict[str, Any]) -> Dict[str, Any]:
@@ -174,6 +179,7 @@ def crop_particle_from_arrays(
 
     Returns:
         Tuple of the cropped grayscale array (or None) and metadata about the crop.
+        The array owns its data (it is never a view of ``full_gray_image``).
     """
     normalized = normalized_crop_config(crop_config)
     metadata: Dict[str, Any] = {
@@ -323,7 +329,9 @@ def crop_particle_from_arrays(
     if cropped_gray is None or cropped_gray.size == 0:
         return None, metadata
 
-    return cropped_gray, metadata
+    # The slicing modes return views of the full frame; a copy lets the frame be freed
+    # while the crop is kept (Stage 2 holds every crop of a sample until it ends).
+    return cropped_gray.copy(), metadata
 
 
 class ParticleCropper:

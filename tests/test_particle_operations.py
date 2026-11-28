@@ -7,8 +7,67 @@ cv2 = pytest.importorskip("cv2", reason="OpenCV is required for particle croppin
 from src.core.particle_operations import (
     compute_square_for_rotated_rectangle,
     crop_particle_from_arrays,
+    crop_rotated,
     detect_cropped_particle_on_boundary,
 )
+
+CROP_MODES = ['rotational_rectangle', 'centroid_square', 'centroid_square_rr', 'bounding_box', 'bounding_box_rr']
+
+
+def _smooth_frame(side: int = 600) -> np.ndarray:
+    rng = np.random.default_rng(0)
+    return cv2.GaussianBlur(rng.integers(0, 256, (side, side), dtype=np.uint8), (0, 0), 4)
+
+
+def _full_frame_rotated_crop(image, center, size, angle):
+    """The former crop_rotated(): rotate the whole frame, then slice the window (padding 0)."""
+    rot_mat = cv2.getRotationMatrix2D(center, angle, 1.0)
+    rotated = cv2.warpAffine(image, rot_mat, (image.shape[1], image.shape[0]), flags=cv2.INTER_CUBIC)
+    x0, y0 = int(center[0] - size[0] / 2), int(center[1] - size[1] / 2)
+    return rotated[max(0, y0):min(image.shape[0], y0 + size[1]), max(0, x0):min(image.shape[1], x0 + size[0])]
+
+
+@pytest.mark.parametrize('mode', CROP_MODES)
+def test_crop_owns_its_data(mode):
+    """No crop may be a view of the frame: Stage 2 keeps every crop of a sample, and a
+    view keeps its whole (or whole rotated) frame alive."""
+    frame = _smooth_frame()
+    particle = pd.Series({
+        'X': 300.0, 'Y': 280.0, 'bounding_x': 280, 'bounding_y': 240, 'bounding_w': 40, 'bounding_h': 80,
+        'rot_rect_width': 35.0, 'rot_rect_height': 75.0, 'rot_rect_angle': 30.0,
+    })
+    crop, _ = crop_particle_from_arrays({'mode': mode, 'adaptive_padding_factor': 0.2}, frame, frame, particle)
+
+    assert crop is not None and crop.size > 0
+    assert crop.base is None
+    assert not np.shares_memory(crop, frame)
+
+
+@pytest.mark.parametrize('center, size, angle', [
+    ((300.0, 280.0), (40, 90), 30.0),      # interior
+    ((310.7, 255.2), (61, 23), -75.5),     # interior, fractional centre
+    ((12.0, 300.0), (50, 120), 120.0),     # clipped at the left edge
+    ((590.0, 595.0), (80, 80), 45.0),      # clipped at a corner
+])
+def test_crop_rotated_matches_full_frame_rotation(center, size, angle):
+    """Warping only the window gives the window of the rotated full frame (same shape;
+    pixel values within OpenCV's 1/32-pixel fixed-point resampling)."""
+    frame = _smooth_frame()
+    crop = crop_rotated(frame, center, size, angle, padding=0)
+    reference = _full_frame_rotated_crop(frame, center, size, angle)
+
+    assert crop.shape == reference.shape
+    diff = np.abs(crop.astype(int) - reference.astype(int))
+    assert diff.max() <= 2
+    assert np.mean(diff > 0) < 0.02
+
+
+def test_crop_rotated_window_outside_image_is_empty():
+    """A window entirely outside the frame gives an empty crop (the former slicing
+    wrapped negative indices around and returned a strip of the frame)."""
+    frame = _smooth_frame()
+    crop = crop_rotated(frame, (-60.0, 300.0), (40, 40), 10.0, padding=0)
+    assert crop.size == 0
 
 
 def test_compute_square_for_rotated_rectangle_builds_square_and_clips_to_image():
