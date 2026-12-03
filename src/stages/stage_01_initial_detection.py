@@ -81,7 +81,9 @@ _STAGE1_BATCH_REQUIRED_KEYS = {
     '': ('BG_frame_offset_mode', 'bg_offset_val', 'bg_offset_min_time_s'),
     'tracking': (
         'enabled', 'track_in_2d', 'search_range_mm', 'memory_frames', 'min_track_length',
+        'adaptive_stop_fraction', 'adaptive_step',
     ),
+    'dense_frame_guard': ('min_detections', 'median_factor', 'max_excluded_frame_fraction'),
 }
 _STAGE1_EXTERNAL_BACKGROUND_KEYS = {
     'external_background': (
@@ -961,7 +963,10 @@ def _process_particle_coordinates_for_tracking_df(input_df: pd.DataFrame, pixel_
     df = df[key_cols + other_cols]
     return df
 
-def _track_particles_3d(processed_df, search_range_mm, memory_frames, min_track_length, track_in_2d=False):
+def _track_particles_3d(
+    processed_df, search_range_mm, memory_frames, min_track_length, track_in_2d=False,
+    adaptive_stop_mm=None, adaptive_step=None,
+):
     """Run trackpy to build particle trajectories from processed coordinates.
 
     Links in 3D ``(x, y, z)`` by default. When ``track_in_2d`` is True, links in
@@ -972,6 +977,17 @@ def _track_particles_3d(processed_df, search_range_mm, memory_frames, min_track_
     by ~0.2*k mm, breaking the link once that reaches ``search_range``). Dropping z
     from the link metric fixes both. ``z`` is always retained in the returned frame
     for the downstream depth merge and reconstruction, regardless of this flag.
+
+    ``adaptive_stop_mm`` and ``adaptive_step`` enable trackpy's adaptive search. trackpy
+    solves each group of mutually competing candidate links (a subnetwork) exactly, and the
+    cost of that grows combinatorially with the group size. Without adaptive search a group
+    of up to 30 particles is attempted, which can take hours. With it, a group above 15
+    particles is re-split by shrinking the search range for that group only (multiplied by
+    ``adaptive_step`` per step, down to ``adaptive_stop_mm``). Groups of up to 15 particles,
+    i.e. all of them in normal recordings, are linked exactly as before.
+
+    Raises:
+        ProcessingError: when a group stays too large even at ``adaptive_stop_mm``.
     """
     if processed_df.empty:
         logger.warning("Input DataFrame for tracking is empty. Skipping tracking.")
@@ -985,13 +1001,24 @@ def _track_particles_3d(processed_df, search_range_mm, memory_frames, min_track_
     for col in ('x', 'y', 'z'):
         tp_df[col] = pd.to_numeric(tp_df[col], errors='coerce')
     tp_df.dropna(subset=pos_cols, inplace=True)
-    trajectories = tp.link(
-        tp_df,
-        search_range=search_range_mm,
-        memory=memory_frames,
-        pos_columns=pos_cols,
-        t_column='frame'
+    adaptive_kwargs = (
+        {'adaptive_stop': adaptive_stop_mm, 'adaptive_step': adaptive_step} if adaptive_stop_mm else {}
     )
+    try:
+        trajectories = tp.link(
+            tp_df,
+            search_range=search_range_mm,
+            memory=memory_frames,
+            pos_columns=pos_cols,
+            t_column='frame',
+            **adaptive_kwargs,
+        )
+    except tp.SubnetOversizeException as e:
+        raise ProcessingError(
+            f"Particle linking failed: a group of competing candidate links is too large to solve "
+            f"({e}). This indicates a flood of false detections in consecutive frames that the "
+            f"dense-frame guard did not remove."
+        ) from e
     num_tracks_raw = trajectories['particle'].nunique()
     logger.info(f"   - trackpy identified {num_tracks_raw} raw tracks.")
     logger.info(f"   - Filtering out tracks shorter than {min_track_length} frames...")
@@ -1050,6 +1077,14 @@ def run_particle_tracking(
     if unset:
         raise ConfigError(f"Tracking parameters must be set and non-zero: {', '.join(unset)}")
     track_in_2d = bool(tracking_config['track_in_2d'])
+    adaptive_stop_fraction = float(tracking_config['adaptive_stop_fraction'])
+    adaptive_step = float(tracking_config['adaptive_step'])
+    for name, value in (('adaptive_stop_fraction', adaptive_stop_fraction), ('adaptive_step', adaptive_step)):
+        if not 0 < value < 1:
+            raise ConfigError(f"tracking.{name} must lie between 0 and 1 (exclusive), got {value}.")
+    # Relative to the search range actually used (tracking.search_range_mm, or the
+    # static-object range in external-background runs).
+    adaptive_stop_mm = adaptive_stop_fraction * search_range_mm
 
     processed_data = _process_particle_coordinates_for_tracking_df(
         fused_df, pixel_to_mm_factor
@@ -1059,7 +1094,8 @@ def run_particle_tracking(
         return processed_data
 
     tracked_data = _track_particles_3d(
-        processed_data, search_range_mm, memory_frames, min_track_length, track_in_2d=track_in_2d
+        processed_data, search_range_mm, memory_frames, min_track_length, track_in_2d=track_in_2d,
+        adaptive_stop_mm=adaptive_stop_mm, adaptive_step=adaptive_step,
     )
     if tracked_data.empty:
         logger.warning("Tracking workflow stopped: No tracks survived the filtering process.")
@@ -1107,6 +1143,67 @@ def _drop_lint_detections(
     """
     lint_mask = fused_df['s1_solidity'] <= lint_max_solidity
     return fused_df.loc[~lint_mask].reset_index(drop=True), fused_df.loc[lint_mask].reset_index(drop=True)
+
+
+def _frame_label(source_image_filename: str) -> str:
+    """'frame <n>' from a frame filename (``..._f00133_...``), else the filename itself."""
+    match = re.search(r'_f(\d+)', str(source_image_filename))
+    return f"frame {int(match.group(1))}" if match else str(source_image_filename)
+
+
+def _exclude_dense_frames(
+    fused_df: pd.DataFrame,
+    guard_config: Dict[str, Any],
+    n_frames_analysed: int,
+    sample_id: str,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Remove the detections of frames with implausibly many detections; return (kept, excluded).
+
+    A frame is dense when its detection count exceeds
+    ``max(min_detections, median_factor x median)``, where the median is the sample's
+    detections per frame (over frames with at least one detection). Such a flood comes from
+    a failed FG/BG subtraction (thresholding that collapses into the noise floor), not from
+    organisms. Besides adding false detections, two consecutive dense frames make the
+    particle linking grow combinatorially: in sample 20261125_plate203_well7 one such pair
+    (471 and 433 detections, median 12) kept trackpy linking until the 12-h job limit.
+    Excluding a few frames costs little, because the tracking memory bridges the gap. The
+    excluded frames are logged by number and their detections are returned for saving.
+
+    Raises:
+        ImageProcessingError: when more than ``max_excluded_frame_fraction`` of the analysed
+            frames are dense; the sample's detections can then no longer be trusted.
+    """
+    no_rows = fused_df.iloc[0:0]
+    if fused_df.empty:
+        return fused_df, no_rows
+    counts = fused_df.groupby('source_image_filename').size()
+    median_count = float(counts.median())
+    limit = max(float(guard_config['min_detections']), float(guard_config['median_factor']) * median_count)
+    dense = counts[counts > limit].sort_index()
+    if dense.empty:
+        return fused_df, no_rows
+
+    dense_mask = fused_df['source_image_filename'].isin(dense.index)
+    kept = fused_df.loc[~dense_mask].reset_index(drop=True)
+    excluded = fused_df.loc[dense_mask].reset_index(drop=True)
+    excluded_fraction = len(dense) / max(int(n_frames_analysed), 1)
+    max_fraction = float(guard_config['max_excluded_frame_fraction'])
+    frame_list = ", ".join(f"{_frame_label(name)} ({count})" for name, count in dense.items())
+    summary = (
+        f"{len(dense)} of {n_frames_analysed} frames of {sample_id} have more than {limit:g} detections "
+        f"(limit = max({guard_config['min_detections']}, {guard_config['median_factor']} x median "
+        f"{median_count:g}); {excluded_fraction:.1%} of frames, allowed {max_fraction:.1%}): {frame_list}"
+    )
+    if excluded_fraction > max_fraction:
+        raise ImageProcessingError(
+            f"Dense-frame guard: {summary}. Too many frames look like failed background subtractions "
+            f"for the sample's detections to be trusted."
+        )
+    logger.warning(
+        f"Dense-frame guard: {summary}. Treating these frames as failed background subtractions: "
+        f"their {len(excluded)} detections are excluded before tracking; {len(kept)} remain."
+    )
+    return kept, excluded
 
 
 def run_stage_01_initial_detection(
@@ -1262,25 +1359,34 @@ def run_stage_01_initial_detection(
             f"before tracking for {sample_id}; {len(final_sample_df)} remain."
         )
 
+    if not final_sample_df.empty:
+        final_sample_df, dense_frame_detections_df = _exclude_dense_frames(
+            final_sample_df, config_s1['dense_frame_guard'], len(frame_pairs), sample_id,
+        )
+        if not dense_frame_detections_df.empty:
+            save_dataframe_to_csv(
+                dense_frame_detections_df, output_dir_stage1,
+                f"{sample_id}_stage1_rejected_dense_frame_detections.csv",
+            )
+
     final_output_filename = f"{sample_id}_stage1_tracked_particles.csv"
     final_output_path = os.path.join(output_dir_stage1, final_output_filename)
     
     tracking_config = config_s1['tracking']
     if tracking_config['enabled']:
         # Track fused particles and defer file I/O to the stage wrapper.
-        try:
-            if external_background_config is not None:
-                memory_frames, search_range_mm = sweep_period_frames, static_search_range_mm
-            else:
-                memory_frames = tracking_config['memory_frames']
-                search_range_mm = tracking_config['search_range_mm']
-            tracked_df = run_particle_tracking(
-                final_sample_df, sample_id, tracking_config, memory_frames, search_range_mm,
-                recording.pixel_to_mm_factor,
-            )
-        except Exception as e:
-            logger.exception(f"Particle tracking failed for sample {sample_id}: {e}")
-            tracked_df = pd.DataFrame()
+        # A tracking error is not caught here: it stops the sample (run_pipeline reports it).
+        # Catching it and saving the detections without track IDs let an untracked sample
+        # pass Stage 1 unnoticed, although the later stages select particles per track.
+        if external_background_config is not None:
+            memory_frames, search_range_mm = sweep_period_frames, static_search_range_mm
+        else:
+            memory_frames = tracking_config['memory_frames']
+            search_range_mm = tracking_config['search_range_mm']
+        tracked_df = run_particle_tracking(
+            final_sample_df, sample_id, tracking_config, memory_frames, search_range_mm,
+            recording.pixel_to_mm_factor,
+        )
 
         if tracked_df.empty and not final_sample_df.empty:
             logger.warning("Particle tracking returned no tracks; saving fused detections with empty track IDs.")
