@@ -453,6 +453,19 @@ stage_01_initial_detection:
   particle_comparison:
     search_radius_factor: 2.0
     default_particle_area: 2000
+  # Dense-frame guard (batch Stage 1, before tracking). A frame with more detections than
+  # max(min_detections, median_factor x the sample's median detections per frame) is treated
+  # as a failed FG/BG subtraction: its detections are excluded (saved to
+  # <sample>_stage1_rejected_dense_frame_detections.csv) and tracking memory bridges the gap.
+  # If more than max_excluded_frame_fraction of the frames are dense, the sample fails.
+  # In part8 of size_SRA_trial2_day1 the other samples had at most 21 detections per frame;
+  # 20261125_plate203_well7 had 5 frames with 280-732 detections (median 12), and linking
+  # two consecutive ones ran until the 12-h job limit. Set max_excluded_frame_fraction to 0
+  # to fail every sample that has any dense frame instead.
+  dense_frame_guard:
+    min_detections: 100
+    median_factor: 10
+    max_excluded_frame_fraction: 0.05
   tracking:
     enabled: true
     # The pixel scale (mm per image pixel) is not set here: it is read from each recording's
@@ -467,6 +480,13 @@ stage_01_initial_detection:
     search_range_mm: 1.0    # was 0.6: headroom for faster xy motion (FOV is ~15.5 mm)
     memory_frames: 10
     min_track_length: 5     # was 10: fast movers cross the focal window in fewer frames
+    # trackpy adaptive search: a group of more than 15 competing particles is re-split by
+    # shrinking the search range for that group only (x adaptive_step per step), down to
+    # adaptive_stop_fraction of the search range in use. Bounds the combinatorial linking
+    # cost (an unbounded group of up to 30 particles can take hours); groups of up to 15
+    # particles are linked exactly as before.
+    adaptive_stop_fraction: 0.1
+    adaptive_step: 0.95
 
 # -----------------------------------------------------------------------------
 # Stage 2: Universal Characterization
