@@ -14,6 +14,8 @@ data/training_data/
 
 Each subfolder can contain any number of PNG/JPEG crops. The script will scan both folders, derive the class label from the parent directory name, and generate the feature tables internally—no CSVs are required.
 
+The crops must be made in the crop mode the pipeline runs with (`stage_02_characterization.cropping.mode`). The current training crops are `rotational_rectangle` crops, so the classifier trained on them is reliable only when Stage 2 crops in that mode: `bounding_box` crops differ from everything it was trained on and get markedly lower probabilities. To change the crop mode, rebuild `good/` and `bad/` from Stage 2 crops made in the new mode and retrain.
+
 > Tip: If you prefer to use pre-computed feature CSVs, pass `--csv-files` with one or more paths. Image-folder mode is skipped whenever CSVs are explicitly supplied.
 
 ## Quick start

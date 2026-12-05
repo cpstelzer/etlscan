@@ -153,7 +153,7 @@ A config file with a top-level `base_config: "<file>"` is a *variant*: it holds 
 
 1. **Input batches** – A batch directory contains one directory per sample (recording), named `YYYYMMDD_plate<P>_well<W>` (sweep recordings append the step size and pattern, e.g. `_400um_zigzag`). Frames are PNG files named `YYYYMMDD_plate<P>_well<W>_f<NNNNN>_dpt<D>_fd<F>mm.png` (frame number, ETL setting in diopters, focal distance in mm), next to the recording's `metadata_log.csv`. The acquisition scripts write this layout.
 2. **Experiment design (optional)** – A CSV with one row per sample (`date`, `plate`, `well`, `scan_step_um`, and any factor columns), passed with `--experiment_design`. It is validated against each sample's `metadata_log.csv`, and the factor columns are added to the output tables.
-3. **Training crops (optional)** – Curated crops in `data/training_data/good/` and `data/training_data/bad/`. Both training scripts consume this layout using the Stage 2 crop outputs.
+3. **Training crops (optional)** – Curated crops in `data/training_data/good/` and `data/training_data/bad/`. Both training scripts consume this layout using the Stage 2 crop outputs. Make them in the crop mode the pipeline runs with (`stage_02_characterization.cropping.mode`, currently `rotational_rectangle`): a classifier scores crops of another mode poorly.
 
 ## Running the pipeline
 

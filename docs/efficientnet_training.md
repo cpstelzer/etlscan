@@ -4,7 +4,7 @@ This guide shows how to train the CNN alternative to the RandomForest stage 3 cl
 
 ## 1. Prepare the dataset
 
-Reuse the same curated crops used by the RandomForest classifier. By default the trainer looks under `data/training_data/` with two class folders: `good/` and `bad/`.
+Reuse the same curated crops used by the RandomForest classifier. By default the trainer looks under `data/training_data/` with two class folders: `good/` and `bad/`. They must be crops in the mode the pipeline runs with (currently `rotational_rectangle`); see the crop-mode note in `random_forest_training.md`.
 
 ```
 data/

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
-# leo5 limits resident memory (RSS). The pipeline peaked at ~1.4 GB per job
-# (Nov 2026). 8G leaves room until the current code has been measured: read
-# MaxRSS at the end of the job log and lower this value accordingly.
-#SBATCH --mem=8G
+# leo5 limits resident memory (RSS). Measured with commit bf7ec51 (Dec 2026,
+# 2 samples): MaxRSS 1.13 GB. 4G leaves room for samples with more particles;
+# MaxRSS is printed at the end of every job log.
+#SBATCH --mem=4G
 #SBATCH --time=12:00:00
 #SBATCH --job-name=etlscan
 #SBATCH --mail-type=FAIL
