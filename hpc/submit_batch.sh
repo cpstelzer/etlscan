@@ -3,18 +3,18 @@ set -eu
 # Enable pipefail if supported (older shells or mis-invocations may not support it)
 (set -o pipefail) 2>/dev/null && set -o pipefail
 
-# Usage:
+# Usage (leo5, Slurm):
 #   ./submit_batch.sh /path/to/data_root
 # where /path/to/data_root contains part1/, part2/, ...
+# Submits one job per part*/ directory. All resource requests (CPUs, memory, time)
+# are the #SBATCH lines of submit_ws_job.slrm, the single source of truth.
+# The SGE counterpart for leo4 is submit_batch_sge.sh.
 
 DATA_ROOT="${1:-}"
 
-# Path to the Slurm script that runs one job for one subdirectory
-SLURM_SCRIPT="${SCRATCH}/wellscanner/basedir/submit_ws_job.slrm"
-
-# Resources to enforce at submission time (command-line flags override script defaults)
-CPUS_PER_TASK=4
-MEMORY="48G"
+# The clone of the repository; the job script is taken from it.
+export REPO_ROOT="${REPO_ROOT:-${SCRATCH}/wellscanner/etlscan}"
+SLURM_SCRIPT="${REPO_ROOT}/hpc/submit_ws_job.slrm"
 
 if [[ -z "$DATA_ROOT" ]]; then
   echo "ERROR: Missing argument."
@@ -44,12 +44,10 @@ echo "Submitting ${#subdirs[@]} jobs found under:"
 echo "  $DATA_ROOT"
 echo "Using Slurm script:"
 echo "  $SLURM_SCRIPT"
-echo "Forcing resources:"
-echo "  --cpus-per-task=${CPUS_PER_TASK}  --mem=${MEMORY}"
 echo
 
 for subdir in "${subdirs[@]}"; do
   abs_subdir="$(readlink -f "$subdir")"
-  echo "sbatch --cpus-per-task=${CPUS_PER_TASK} --mem=${MEMORY} "$SLURM_SCRIPT" "$abs_subdir""
-  sbatch --cpus-per-task="${CPUS_PER_TASK}" --mem="${MEMORY}" "$SLURM_SCRIPT" "$abs_subdir"
+  echo "sbatch \"$SLURM_SCRIPT\" \"$abs_subdir\""
+  sbatch "$SLURM_SCRIPT" "$abs_subdir"
 done

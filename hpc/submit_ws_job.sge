@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+#$ -q std.q
+#$ -N etlscan
+#$ -pe openmp 4
+# leo4 limits virtual memory per slot; the job's limit is h_vmem x 4 slots.
+# The pipeline peaked at ~1.7 GB (maxvmem, Nov 2026). 4G x 4 = 16 GB leaves room
+# until the current code has been measured: read maxvmem at the end of the job
+# log and lower this value accordingly.
+#$ -l h_vmem=4G
+#$ -l h_rt=10:00:00
+#$ -m a
+#$ -M claus-peter.stelzer@uibk.ac.at
+#$ -cwd
+
+# One job for one part*/ directory on leo4 (SGE). Submit all parts with
+# submit_batch_sge.sh; the Slurm counterpart for leo5 is submit_ws_job.slrm.
+#
+# NOTE: -V intentionally omitted -- exporting the interactive session's loaded
+# modules into the job caused an Anaconda3 version conflict (2019.10 vs 2023.10).
+# The job starts from a clean environment instead. To use a clone elsewhere, pass
+# it explicitly: qsub -v REPO_ROOT=/path/to/clone submit_ws_job.sge /path/to/partN
+
+set -eu
+(set -o pipefail) 2>/dev/null && set -o pipefail
+
+INPUT_DIR="${1:-}"
+if [[ -z "$INPUT_DIR" ]]; then
+  echo "ERROR: Missing input directory argument."
+  echo "Usage: qsub $0 /path/to/partN"
+  exit 1
+fi
+
+if [[ ! -d "$INPUT_DIR" ]]; then
+  echo "ERROR: Input directory not found: $INPUT_DIR"
+  exit 1
+fi
+
+# Derive paths
+REPO_ROOT="${REPO_ROOT:-${SCRATCH}/wellscanner/etlscan}"
+PIPELINE_SCRIPT="${REPO_ROOT}/scripts/run_pipeline.py"
+# Cluster variant of config.yml: identical analysis parameters, cluster paths.
+CONFIG_FILE="${REPO_ROOT}/config/config_hpc.yml"
+
+echo "Job started on:  $(hostname)"
+echo "Input directory: $INPUT_DIR"
+echo "Repo root:       $REPO_ROOT"
+echo "Code version:    $(git -C "$REPO_ROOT" describe --tags --always --dirty 2>/dev/null || echo unknown)"
+echo "Config:          $CONFIG_FILE"
+echo "Slots reserved:  $NSLOTS"
+echo
+
+# Start from a clean module environment, then load what we need.
+module purge
+module load Anaconda3/2023.10/miniconda-base-2023.10
+
+# Source conda into this non-interactive shell.
+# Sourcing the profile script is more reliable in batch jobs than
+# eval "$(conda shell.bash hook)", which requires a working interactive shell.
+source "${UIBK_CONDA_DIR}/etc/profile.d/conda.sh"
+
+# Conda activation scripts may reference unset variables; suspend set -u briefly.
+set +u
+conda activate wellscan_env
+set -u
+
+cd "$REPO_ROOT"
+
+# Pin the math libraries to 1 thread to avoid oversubscribing the reserved slots.
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export NUMEXPR_NUM_THREADS=1
+export VECLIB_MAXIMUM_THREADS=1
+
+# stdin from /dev/null: a batch job cannot answer interactive prompts (e.g. missing
+# flat-field files), so such a prompt fails the sample at once instead of waiting.
+python "$PIPELINE_SCRIPT" \
+  --input_batch_dir "$INPUT_DIR" \
+  --stages all \
+  --config "$CONFIG_FILE" < /dev/null
+
+# Resource consumption of this job (maxvmem for tuning h_vmem)
+qstat -j $JOB_ID | awk 'NR==1,/^scheduling info:/'
