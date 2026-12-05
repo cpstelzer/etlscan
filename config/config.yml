@@ -494,6 +494,11 @@ stage_01_initial_detection:
 stage_02_characterization:
   cropping:
     save_all_particle_crops: true
+    # The Stage-3 classifier models are trained on the crops in data/training_data/
+    # (good, bad), which are rotational_rectangle crops, and they score bounding_box
+    # crops poorly. Keep this mode while those models are in use; changing it needs new
+    # training crops made in the new mode and a retrained model
+    # (docs/random_forest_training.md).
     mode: "rotational_rectangle" # "bounding_box" or "rotational_rectangle"
     adaptive_padding_factor: 0.2
   quality_features:

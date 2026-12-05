@@ -3,10 +3,10 @@
 #$ -N etlscan
 #$ -pe openmp 4
 # leo4 limits virtual memory per slot; the job's limit is h_vmem x 4 slots.
-# The pipeline peaked at ~1.7 GB (maxvmem, Nov 2026). 4G x 4 = 16 GB leaves room
-# until the current code has been measured: read maxvmem at the end of the job
-# log and lower this value accordingly.
-#$ -l h_vmem=4G
+# Measured with commit bf7ec51 (Dec 2026, 2 samples): maxvmem 1.27 GB.
+# 2G x 4 = 8 GB leaves room for samples with more particles; maxvmem is printed
+# at the end of every job log.
+#$ -l h_vmem=2G
 #$ -l h_rt=10:00:00
 #$ -m a
 #$ -M claus-peter.stelzer@uibk.ac.at
