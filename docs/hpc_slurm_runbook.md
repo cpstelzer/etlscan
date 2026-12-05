@@ -1,13 +1,35 @@
-# HPC Slurm runbook
+# HPC runbook (leo5: Slurm, leo4: SGE)
 
 This project can run cleanly on HPC clusters, but a few path and job-isolation details matter.
+The clusters run the same code and the same analysis parameters as the PC; only the
+filesystem roots differ (`config/config_hpc.yml`).
 
-## 1) Data placement
+## 0) Installing and updating the code on a cluster
+
+- Each cluster uses a clone of this repository at `$SCRATCH/wellscanner/etlscan` (the default
+  `REPO_ROOT` of the job scripts). If leo4 and leo5 share `$SCRATCH`, one clone serves both.
+  - first time: `git clone https://github.com/cpstelzer/etlscan.git $SCRATCH/wellscanner/etlscan`
+  - update: `cd $SCRATCH/wellscanner/etlscan && git pull`
+- Do not edit the clone. Changes go to `main` through a pull request and reach the clusters
+  with `git pull`. Every job log records the code it ran (`Code version:`, from `git describe`).
+- `config/config_hpc.yml` is a variant of `config.yml` (`base_config`) that sets only
+  `paths.pipeline_base: "$SCRATCH/wellscanner/basedir"` and `paths.raw_data_root`. The job
+  scripts pass it to `run_pipeline.py`. `tests/test_config_hpc_variant.py` checks that it
+  changes nothing else.
+- Environment: the conda environment `wellscan_env`. Its scikit-learn must be the version the
+  Stage-3 model files were saved with (1.6.1 as of Dec 2026, like the PC);
+  check with `python -c "import sklearn; print(sklearn.__version__)"`.
+
+## 1) Data placement and job submission
 Raw data, i.e., sample directories containing the image series (e.g., 20260212_plate101_well1) are stored in the experiment folders inside wellscanner/ (e.g., size_AS1_S1).
 
 - To prepare the raw data for batch processing use `distribute_parts.sh`. This program splits the folders in a given directory into several “part” folders (e.g., part1–part8)  so each part contains about the same number of folders. It also copies 1_flat_field into every part. If needed, it can undo the split and put the folders back where they were.
-- To submit jobs to the cluster (each "part" folder a separate job), execute `submit_batch.sh`, which is a driver Bash script that discovers part1/, part2/, … and submits one Slurm job per subdirectory
-- Individual jobs are submitted by `submit_ws_job.slrm` which accepts exactly one argument: `input_dir` (a part*/ directory), validates it, activates the environment, and runs your pipeline on that directory.
+- Every part (or other batch folder) needs its `1_flat_field` (or each sample its own). A batch job cannot answer the "Proceed without flat-field correction?" prompt: its stdin is `/dev/null`, so the sample fails at once.
+- To submit jobs (each "part" folder a separate job), run the driver script from the folder where the job logs should go (e.g. `$SCRATCH/wellscanner/basedir`). It discovers part1/, part2/, … and submits one job per part:
+  - leo5 (Slurm): `$SCRATCH/wellscanner/etlscan/hpc/submit_batch.sh <data_root>`, jobs run `hpc/submit_ws_job.slrm`
+  - leo4 (SGE): `$SCRATCH/wellscanner/etlscan/hpc/submit_batch_sge.sh <data_root>`, jobs run `hpc/submit_ws_job.sge`
+- A single job takes exactly one argument, `input_dir` (a part*/ directory): `sbatch …/hpc/submit_ws_job.slrm <dir>` or `qsub …/hpc/submit_ws_job.sge <dir>`. It validates the directory, activates the environment, and runs the pipeline on it.
+- Resource requests live only in the job scripts (`#SBATCH` / `#$` lines). Memory is counted differently: leo5 limits resident memory (`--mem`, per job), leo4 virtual memory per slot (`h_vmem` × 4 slots). Each job prints its peak at the end (`MaxRSS` from `sstat` / `maxvmem` from `qstat`); size the requests from those values.
 
 ## 2) Output placement (important)
 
@@ -16,7 +38,7 @@ Raw data, i.e., sample directories containing the image series (e.g., 20260212_p
 - per-sample outputs: `<paths.pipeline_base>/data/output/<batch>/<sample>/...`
 - batch rollups: `<paths.pipeline_base>/<batch>.csv`, `<batch>_stage3_filtered_good.csv`, etc.
 
-For cluster runs, set `paths.pipeline_base` in `config/config.yml` to a writable shared filesystem path (e.g., under `$SCRATCH`) so:
+On the clusters `config/config_hpc.yml` sets `paths.pipeline_base` to `$SCRATCH/wellscanner/basedir`, a writable shared filesystem path, so:
 
 - compute nodes can write stage outputs,
 - login nodes can read results later,
@@ -52,13 +74,13 @@ Recommended pattern:
 
 ## 5) Preflight checklist
 
-Before `sbatch`:
+Before submitting:
 
-1. `paths.pipeline_base` points to writable shared storage.
-2. `--input_batch_dir` exists and contains sample subfolders in the expected naming format (`YYYYMMDD_plateX_wellY`).
-3. Stage 3 model artifacts exist under `<paths.pipeline_base>/models` (or symlink resolves).
+1. The clone is up to date (`git pull`) and the job scripts use `config/config_hpc.yml`.
+2. `--input_batch_dir` exists and contains sample subfolders in the expected naming format (`YYYYMMDD_plateX_wellY`), each with its `metadata_log.csv`, plus `1_flat_field`.
+3. Stage 3 model artifacts exist under `<paths.pipeline_base>/models` (or symlink resolves), and the environment's scikit-learn matches the version they were saved with.
 4. Conda env includes optional dependencies if using EfficientNet (`torch`, `torchvision`, `Pillow`).
-5. Job log paths are configured via `#SBATCH --output/--error`.
+5. Job log paths are configured via `#SBATCH --output/--error` (leo5) or `-cwd` (leo4: logs in the submission folder).
 
 ## 6) External-background datasets
 

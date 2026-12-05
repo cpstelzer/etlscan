@@ -1,0 +1,11 @@
+# config/config_hpc.yml
+# Variant of config.yml for the UIBK HPC clusters leo4 (SGE) and leo5 (Slurm).
+# It holds only the values that differ on the clusters: the two filesystem roots.
+# Every analysis parameter comes from config.yml, so the PC and the clusters
+# process data with identical settings. See docs/hpc_slurm_runbook.md.
+base_config: "config.yml"
+
+paths:
+  # $SCRATCH is expanded at load time and has the same layout on leo4 and leo5.
+  pipeline_base: "$SCRATCH/wellscanner/basedir"
+  raw_data_root: "$SCRATCH/wellscanner"

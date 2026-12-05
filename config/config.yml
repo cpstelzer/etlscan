@@ -494,7 +494,7 @@ stage_01_initial_detection:
 stage_02_characterization:
   cropping:
     save_all_particle_crops: true
-    mode: "bounding_box" # "bounding_box" or "rotational_rectangle"
+    mode: "rotational_rectangle" # "bounding_box" or "rotational_rectangle"
     adaptive_padding_factor: 0.2
   quality_features:
     black_mask_check:

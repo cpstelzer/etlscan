@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=48G
-#SBATCH --time=8:00:00
+# leo5 limits resident memory (RSS). The pipeline peaked at ~1.4 GB per job
+# (Nov 2026). 8G leaves room until the current code has been measured: read
+# MaxRSS at the end of the job log and lower this value accordingly.
+#SBATCH --mem=8G
+#SBATCH --time=12:00:00
 #SBATCH --job-name=etlscan
-#SBATCH --mail-type=BEGIN,END,FAIL
+#SBATCH --mail-type=FAIL
 #SBATCH --mail-user=claus-peter.stelzer@uibk.ac.at
 #SBATCH --output=%x_%j.out
 #SBATCH --error=%x_%j.err
+
+# One job for one part*/ directory on leo5 (Slurm). Submit all parts with
+# submit_batch.sh; the SGE counterpart for leo4 is submit_ws_job.sge.
 
 set -eu
 # Enable pipefail if the current shell supports it
@@ -29,11 +35,14 @@ fi
 # Override with REPO_ROOT=/path/to/clone sbatch ... if the clone lives elsewhere.
 REPO_ROOT="${REPO_ROOT:-${SCRATCH}/wellscanner/etlscan}"
 PIPELINE_SCRIPT="${REPO_ROOT}/scripts/run_pipeline.py"
-CONFIG_FILE="${REPO_ROOT}/config/config.yml"
+# Cluster variant of config.yml: identical analysis parameters, cluster paths.
+CONFIG_FILE="${REPO_ROOT}/config/config_hpc.yml"
 
-echo "Job started on: $(hostname)"
+echo "Job started on:  $(hostname)"
 echo "Input directory: $INPUT_DIR"
 echo "Repo root:       $REPO_ROOT"
+echo "Code version:    $(git -C "$REPO_ROOT" describe --tags --always --dirty 2>/dev/null || echo unknown)"
+echo "Config:          $CONFIG_FILE"
 echo
 
 module load Anaconda3/2023.10/miniconda-base-2023.10
@@ -56,4 +65,9 @@ export MKL_NUM_THREADS=1
 export NUMEXPR_NUM_THREADS=1
 export VECLIB_MAXIMUM_THREADS=1
 
-python "$PIPELINE_SCRIPT"   --input_batch_dir "$INPUT_DIR"   --stages all   --config "$CONFIG_FILE"
+# stdin from /dev/null: a batch job cannot answer interactive prompts (e.g. missing
+# flat-field files), so such a prompt fails the sample at once instead of waiting.
+python "$PIPELINE_SCRIPT"   --input_batch_dir "$INPUT_DIR"   --stages all   --config "$CONFIG_FILE" < /dev/null
+
+# Peak memory of this job (Slurm counts resident memory, RSS), for tuning --mem.
+sstat --jobs="${SLURM_JOB_ID}.batch" --format=JobID,MaxRSS,MaxVMSize || true
